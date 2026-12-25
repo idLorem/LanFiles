@@ -147,6 +147,15 @@ public class MainActivity extends Activity {
         }
     }
 
+    static WifiManager.WifiLock fast;
+
+    /** Full Wi-Fi speed only while files are moving: holding it all the time drains the battery. Calls are counted. */
+    static void wifi(boolean on) {
+        WifiManager.WifiLock l = fast;
+        if (l == null) return;
+        if (on) l.acquire(); else l.release();
+    }
+
     static synchronized void init(Context ctx) {
         if (prefs != null) return;
         prefs = ctx.getSharedPreferences("lanfiles", MODE_PRIVATE);
@@ -155,7 +164,7 @@ public class MainActivity extends Activity {
         Net.pins = ip -> prefs.getString("pin:" + ip, "");
         Discovery.searchUntil = System.currentTimeMillis() + 60000;
         WifiManager wifi = (WifiManager) ctx.getSystemService(WIFI_SERVICE);
-        if (wifi != null) { lock = wifi.createMulticastLock("lanfiles"); lock.setReferenceCounted(false); lock.acquire(); }
+        if (wifi != null) { fast = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "lanfiles"); lock = wifi.createMulticastLock("lanfiles"); lock.setReferenceCounted(false); lock.acquire(); }
         server = new Server(shareDir, new Server.Host() {
             public String pin() { return prefs.getString("myPin", ""); }
             public boolean confirm() { return prefs.getBoolean("confirm", true); }
@@ -179,6 +188,7 @@ public class MainActivity extends Activity {
                 MediaScannerConnection.scanFile(ctx, new String[] { f.getPath() }, null, null);
                 if (visible == null) ReceiveService.done(ctx, f.getName());
             }
+            public void active(boolean on) { wifi(on); }
         });
         new Thread(() -> {
             try { server.start(Net.TCP); } catch (IOException ignored) { }
@@ -461,7 +471,7 @@ public class MainActivity extends Activity {
         TextView title = text(sharing != null ? L.t("Send to…", "Куда отправить?") : L.t("Computers", "Компьютеры"), 28, TEXT, true);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         header.addView(iconButton(R.drawable.ic_refresh, L.t("Search again", "Искать заново"), v -> { Discovery.search(); showMain(); }));
-        if (sharing == null) header.addView(iconButton(R.drawable.ic_folder, L.t("Downloads", "Загрузки"), v -> { dlSub = ""; showDownloads(); }));
+        if (sharing == null) header.addView(iconButton(R.drawable.ic_folder, L.t("Downloads", "Загрузки"), v -> showDownloads(downloadDir())));
         if (sharing == null) header.addView(iconButton(R.drawable.ic_settings, L.t("Settings", "Настройки"), v -> showSettings()));
         p.addView(header);
 
@@ -739,8 +749,16 @@ public class MainActivity extends Activity {
     // ---------- downloaded files ----------
 
     String dlSub = "";
+    File dlRoot; // the chosen downloads folder, or the shared one right after receiving
 
     /** Files in the downloads folder, newest first; tap opens a file in another app. Shown after a transfer, since a file manager is far away on a TV. */
+    void showDownloads(File root) { dlRoot = root; dlSub = ""; showDownloads(); }
+
+    /** When the file arrived here: its own date may be years old. */
+    static long arrived(File f) {
+        try { return android.system.Os.stat(f.getPath()).st_ctime; } catch (android.system.ErrnoException e) { return f.lastModified() / 1000; }
+    }
+
     void showDownloads() {
         screen = "downloads";
         LinearLayout p = page();
@@ -753,11 +771,13 @@ public class MainActivity extends Activity {
         top.addView(iconButton(R.drawable.ic_refresh, L.t("Refresh", "Обновить"), v -> showDownloads()));
         p.addView(top);
 
-        File dir = dlSub.isEmpty() ? downloadDir() : new File(downloadDir(), dlSub);
+        File dir = dlSub.isEmpty() ? dlRoot : new File(dlRoot, dlSub);
         List<File> items = new ArrayList<>();
         File[] all = dir.listFiles();
         if (all != null) for (File f : all) if (!f.getName().startsWith(".")) items.add(f);
-        items.sort((a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        Map<File, Long> when = new HashMap<>();
+        for (File f : items) when.put(f, arrived(f));
+        items.sort((a, b) -> Long.compare(when.get(b), when.get(a)));
         status = text(pretty(dir) + "    ·    " + (items.isEmpty() ? L.t("No files yet", "Файлов пока нет") : L.t("Items: ", "Объектов: ") + items.size()), 13, TEXT3, false);
         status.setPadding(dp(4), dp(8), dp(4), dp(8));
         p.addView(status);
@@ -792,10 +812,9 @@ public class MainActivity extends Activity {
         });
     }
 
-    void showDownloadsAfterTransfer() {
+    void showDownloadsAfterTransfer(File root) {
         if (isFinishing() || screen.equals("settings")) return;
-        dlSub = "";
-        showDownloads();
+        showDownloads(root);
     }
 
     void openFile(File f) {
@@ -871,7 +890,7 @@ public class MainActivity extends Activity {
         final View view;
         final TextView line;
         final ProgressBar bar;
-        final long start = SystemClock.elapsedRealtime();
+        long start = SystemClock.elapsedRealtime();
 
         Card(String title, String button, Runnable onButton) {
             LinearLayout c = new LinearLayout(MainActivity.this);
@@ -904,11 +923,25 @@ public class MainActivity extends Activity {
             view = c;
         }
 
+        /** Progress of a whole transfer: "name — 34% (12 / 500)". Reads the counters on the caller's thread. */
+        Net.Progress of(Net.Cancel t) {
+            return (name, d, n) -> {
+                if (t.files < 2) { ui.post(() -> set(name, d, n)); return; }
+                int no = t.no, files = t.files; long done = t.done + d, bytes = t.bytes;
+                ui.post(() -> { if (no == 1 && d == 0) start = SystemClock.elapsedRealtime(); show(name, " (" + no + " / " + files + ")", done, bytes); });
+            };
+        }
+
         void set(String name, long done, long total) {
-            int pct = total == 0 ? 100 : (int) (done * 100 / total);
+            if (done == 0) start = SystemClock.elapsedRealtime(); // the next file: its bytes are counted from zero again
+            show(name, "", done, total);
+        }
+
+        private void show(String name, String count, long done, long total) {
+            int pct = total == 0 ? 100 : (int) Math.min(100, done * 100 / total);
             double s = (SystemClock.elapsedRealtime() - start) / 1000.0;
             String speed = s < 0.5 ? "" : "  ·  " + L.size((long) (done / s)) + L.t("/s", "/с");
-            line.setText(name + " — " + pct + "%" + speed);
+            line.setText(name + " — " + pct + "%" + count + speed);
             bar.setProgress(pct);
         }
 
@@ -929,7 +962,7 @@ public class MainActivity extends Activity {
             card.close();
             incoming.remove(from);
             toast(L.t("Saved to Download/LanFiles", "Сохранено в Download/LanFiles"));
-            showDownloadsAfterTransfer();
+            showDownloadsAfterTransfer(shareDir);
         }, card, SystemClock.uptimeMillis() + 3000);
     }
 
@@ -1005,6 +1038,27 @@ public class MainActivity extends Activity {
         return n.isEmpty() || n.equals(".") || n.equals("..") ? "file" : n;
     }
 
+    static String skippedText(Net.Cancel t) {
+        return L.t("Skipped: ", "Пропущено: ") + t.skipped.size() + "\n\n"
+            + TextUtils.join("\n", t.skipped.subList(0, Math.min(10, t.skipped.size()))) + (t.skipped.size() > 10 ? "\n…" : "");
+    }
+
+    void warnSkipped(Net.Cancel t) {
+        if (!t.skipped.isEmpty() && !isFinishing()) new AlertDialog.Builder(this).setMessage(skippedText(t)).setPositiveButton("OK", null).show();
+    }
+
+    /** Date of a picked or shared file in milliseconds; 0 = the other app does not tell. */
+    long dateOf(Uri u) {
+        if ("file".equals(u.getScheme())) return new File(u.getPath()).lastModified();
+        try (Cursor c = getContentResolver().query(u, null, null, null, null)) {
+            if (c == null || !c.moveToFirst()) return 0;
+            int i = c.getColumnIndex("last_modified"); // file picker, milliseconds
+            if (i >= 0 && c.getLong(i) > 0) return c.getLong(i);
+            i = c.getColumnIndex("date_modified"); // gallery, seconds
+            return i >= 0 ? c.getLong(i) * 1000 : 0;
+        } catch (RuntimeException e) { return 0; }
+    }
+
     long sizeOf(Uri u) {
         try (AssetFileDescriptor fd = getContentResolver().openAssetFileDescriptor(u, "r")) {
             if (fd == null) return -1;
@@ -1020,40 +1074,48 @@ public class MainActivity extends Activity {
         Card card = new Card(L.t("Sending to ", "Отправка на ") + name, L.t("Cancel", "Отмена"), cancel::cancel);
         card.line.setText(L.t("Waiting for the recipient…", "Ждём ответа получателя…"));
         net.execute(() -> {
+            wifi(true);
             List<File> spooled = new ArrayList<>();
             try {
                 List<String> names = new ArrayList<>();
                 List<Uri> src = new ArrayList<>();
-                List<Long> sizes = new ArrayList<>();
+                List<Long> sizes = new ArrayList<>(), dates = new ArrayList<>();
                 long total = 0;
                 for (Uri u : uris) {
                     String n = displayName(u);
-                    long len = sizeOf(u);
+                    long len = sizeOf(u), date = dateOf(u);
                     if (len < 0) {
                         File f = new File(getCacheDir(), "spool-" + System.nanoTime());
                         try (InputStream in = getContentResolver().openInputStream(u); OutputStream out = new FileOutputStream(f)) {
                             if (in == null) throw new FileNotFoundException(n);
                             byte[] b = new byte[1 << 16]; int k;
                             while ((k = in.read(b)) > 0) out.write(b, 0, k);
+                        } catch (FileNotFoundException | SecurityException e) {
+                            f.delete();
+                            if (uris.size() < 2) throw e;
+                            cancel.skipped.add(n + ": " + e.getMessage());
+                            continue;
                         }
                         spooled.add(f);
                         u = Uri.fromFile(f);
                         len = f.length();
                     }
-                    names.add(n); src.add(u); sizes.add(len); total += len;
+                    names.add(n); src.add(u); sizes.add(len); dates.add(date); total += len;
                 }
+                if (src.isEmpty()) throw new IOException(skippedText(cancel));
+                cancel.files = src.size(); cancel.bytes = total;
                 long free = Net.free(ip, dir);
                 if (free >= 0 && total > free)
                     throw new IOException(L.t("Not enough space on ", "Недостаточно места на ") + name + "\n\n" + L.t("Needed: ", "Нужно: ") + L.size(total) + "\n" + L.t("Free: ", "Свободно: ") + L.size(free));
                 Net.offer(ip, dir, names.size(), total, names, cancel);
                 for (int i = 0; i < src.size(); i++) {
+                    cancel.no = i + 1;
                     try (InputStream in = getContentResolver().openInputStream(src.get(i))) {
                         if (in == null) throw new FileNotFoundException(names.get(i));
-                        Net.sendFile(ip, in, sizes.get(i), Net.join(dir.isEmpty() ? "*" : dir, names.get(i)),
-                            (n, d, t) -> ui.post(() -> card.set(n, d, t)), cancel);
+                        Net.sendFile(ip, in, sizes.get(i), Net.join(dir.isEmpty() ? "*" : dir, names.get(i)), dates.get(i), card.of(cancel), cancel);
                     }
                 }
-                ui.post(() -> { toast(L.t("Sent: ", "Отправлено: ") + names.size()); if (screen.equals("remote") && ip.equals(remoteIp)) loadRemote(); });
+                ui.post(() -> { toast(L.t("Sent: ", "Отправлено: ") + names.size()); warnSkipped(cancel); if (screen.equals("remote") && ip.equals(remoteIp)) loadRemote(); });
             } catch (Net.PinException e) {
                 ui.post(() -> askPin(ip, name, () -> sendUris(ip, name, dir, uris)));
             } catch (Net.Canceled e) {
@@ -1061,6 +1123,7 @@ public class MainActivity extends Activity {
             } catch (IOException | RuntimeException e) {
                 ui.post(() -> error(e));
             } finally {
+                wifi(false);
                 for (File f : spooled) f.delete();
                 ui.post(() -> { busy = false; card.close(); });
             }
@@ -1073,13 +1136,17 @@ public class MainActivity extends Activity {
         String ip = remoteIp, name = remoteName, rel = Net.join(remoteDir, e.name);
         Net.Cancel cancel = new Net.Cancel();
         Card card = new Card(L.t("Downloading from ", "Скачивание с ") + name, L.t("Cancel", "Отмена"), cancel::cancel);
+        card.line.setText(L.t("Loading…", "Загрузка…"));
         net.execute(() -> {
+            wifi(true);
             try {
                 File dir = downloadDir();
                 dir.mkdirs();
-                File f = Net.download(ip, rel, e.dir, dir, (n, d, t) -> ui.post(() -> card.set(n, d, t)), cancel);
+                if (e.dir) Net.measure(ip, rel, cancel);
+                File f = Net.download(ip, rel, e.dir, dir, card.of(cancel), cancel);
+                if (cancel.files > 0 && cancel.skipped.size() >= cancel.files) throw new IOException(skippedText(cancel));
                 MediaScannerConnection.scanFile(getApplicationContext(), new String[] { f.getPath() }, null, null);
-                ui.post(() -> { toast(L.t("Saved: ", "Сохранено: ") + pretty(f)); showDownloadsAfterTransfer(); });
+                ui.post(() -> { toast(L.t("Saved: ", "Сохранено: ") + pretty(f)); showDownloadsAfterTransfer(dir); warnSkipped(cancel); });
             } catch (Net.PinException x) {
                 ui.post(() -> askPin(ip, name, () -> download(e)));
             } catch (Net.Canceled x) {
@@ -1087,6 +1154,7 @@ public class MainActivity extends Activity {
             } catch (IOException | RuntimeException x) {
                 ui.post(() -> error(x));
             } finally {
+                wifi(false);
                 ui.post(() -> { busy = false; card.close(); });
             }
         });

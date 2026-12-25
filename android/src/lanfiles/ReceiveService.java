@@ -8,7 +8,6 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
-import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
 
@@ -16,7 +15,6 @@ import android.os.IBinder;
 public final class ReceiveService extends Service {
     static final String CH_KEEP = "keep", CH_ASK = "ask";
     static final int ID_KEEP = 1, ID_ASK = 2, ID_DONE = 3;
-    WifiManager.WifiLock wifi;
 
     /** Starts or stops the service to match the setting. Call only while the app is on screen. */
     static void sync(Context c) {
@@ -59,14 +57,8 @@ public final class ReceiveService extends Service {
         Notification n = builder(this, CH_KEEP, "LanFiles", L.t("Ready to receive files", "Готов принимать файлы")).setOngoing(true).setAutoCancel(false).build();
         if (Build.VERSION.SDK_INT >= 29) startForeground(ID_KEEP, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         else startForeground(ID_KEEP, n);
-        if (wifi == null) {
-            WifiManager w = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
-            if (w != null) { wifi = w.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "lanfiles"); wifi.acquire(); }
-        }
         return START_STICKY;
     }
-
-    @Override public void onDestroy() { if (wifi != null && wifi.isHeld()) wifi.release(); }
 
     @Override public IBinder onBind(Intent i) { return null; }
 }

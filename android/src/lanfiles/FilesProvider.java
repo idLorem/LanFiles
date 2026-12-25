@@ -13,7 +13,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.Locale;
 
-/** Lets other apps open a downloaded file (read only, only inside the downloads folder). */
+/** Lets other apps open a downloaded file (read only, only inside the downloads and the shared folder). */
 public final class FilesProvider extends ContentProvider {
     static final String AUTH = "io.github.idlorem.lanfiles.files";
 
@@ -27,9 +27,11 @@ public final class FilesProvider extends ContentProvider {
 
     File file(Uri u) throws FileNotFoundException {
         try {
-            File f = new File(u.getPath()).getCanonicalFile(), root = MainActivity.downloadDir().getCanonicalFile();
-            if (!f.getPath().startsWith(root.getPath() + File.separator) || !f.isFile()) throw new FileNotFoundException();
-            return f;
+            File f = new File(u.getPath()).getCanonicalFile();
+            if (f.isFile())
+                for (File root : new File[] { MainActivity.downloadDir(), MainActivity.shareDir })
+                    if (f.getPath().startsWith(root.getCanonicalPath() + File.separator)) return f;
+            throw new FileNotFoundException();
         } catch (IOException e) { throw new FileNotFoundException(); }
     }
 

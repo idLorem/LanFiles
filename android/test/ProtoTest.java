@@ -24,12 +24,13 @@ public class ProtoTest {
         byte[] data = new byte[3 * 1024 * 1024 + 17];
         new Random(1).nextBytes(data);
         long[] last = { 0 };
-        Net.sendFile(ip, new ByteArrayInputStream(data), data.length, Net.join("*", "Документы\\тест.bin"), (n, d, t) -> last[0] = d, null);
+        Net.sendFile(ip, new ByteArrayInputStream(data), data.length, Net.join("*", "Документы\\тест.bin"), 1588748889000L, (n, d, t) -> last[0] = d, null);
         check(last[0] == data.length, "PUT progress reached the end");
         File tmp = new File(System.getProperty("java.io.tmpdir"), "lf-proto-" + System.nanoTime());
         tmp.mkdirs();
         File got = Net.download(ip, "Документы\\тест.bin", false, tmp, null, null);
         check(Arrays.equals(java.nio.file.Files.readAllBytes(got.toPath()), data), "PUT then GET round trip");
+        check(got.lastModified() == 1588748889000L, "file date kept both ways");
         check(put2(ip, a[1], "Документы\\тест.bin", 2, null) && sizeOf(ip, "тест.bin") == data.length, "PUT2 skip keeps the file");
         check(put2(ip, a[1], "Документы\\тест.bin", 1, "abc".getBytes()) && sizeOf(ip, "тест.bin") == 3, "PUT2 replace");
         check(!put2(ip, a[1], "Документы\\новый.bin", 1, "abcd".getBytes()) && sizeOf(ip, "новый.bin") == 4, "PUT2 new file is not asked about");
@@ -38,14 +39,17 @@ public class ProtoTest {
         check(Net.list(ip, "").stream().anyMatch(e -> e.name.equals("Переименовано")), "MKD + REN");
         Net.delete(ip, "Переименовано");
         check(Net.list(ip, "").stream().noneMatch(e -> e.name.equals("Переименовано")), "DEL");
-        File d = Net.download(ip, "Документы", true, tmp, null, null);
+        Net.Cancel all = new Net.Cancel();
+        Net.measure(ip, "Документы", all);
+        File d = Net.download(ip, "Документы", true, tmp, null, all);
+        check(all.files == 2 && all.no == 2 && all.bytes == 7 && all.done == 7 && all.skipped.isEmpty(), "common progress of a folder");
         check(new File(d, "тест.bin").length() == 3, "folder download");
         try { Net.list(ip, "..\\.."); check(false, "path escape rejected"); } catch (IOException e) { check(true, "path escape rejected: " + e.getMessage()); }
         Net.Cancel c = new Net.Cancel();
         new Thread(() -> { try { Thread.sleep(150); } catch (InterruptedException ignored) { } c.cancel(); }).start();
         try {
             Net.sendFile(ip, new InputStream() { public int read() { return 0; } public int read(byte[] b, int o, int n) { try { Thread.sleep(5); } catch (InterruptedException ignored) { } return n; } },
-                1L << 30, "*\\big.bin", null, c);
+                1L << 30, "*\\big.bin", 0, null, c);
             check(false, "cancel stops PUT");
         } catch (Net.Canceled e) { check(true, "cancel stops PUT"); }
         System.out.println("ALL OK");

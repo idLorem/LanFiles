@@ -29,8 +29,24 @@ final class Net {
         Canceled() { super(L.t("Canceled", "Отменено")); }
     }
 
+    /** The other computer answered with an error (the connection itself is fine). */
+    static final class RefusedException extends IOException {
+        RefusedException(String m) { super(m); }
+    }
+
+    /** An older version that does not know the command; it answers in its own language. */
+    static boolean isUnknown(IOException e) { return "Unknown command".equals(e.getMessage()) || "Неизвестная команда".equals(e.getMessage()); }
+
+    /** .NET ticks, the date format of the protocol; 0 = unknown. */
+    static long ticks(long millis) { return millis <= 0 ? 0 : millis * 10000L + 621355968000000000L; }
+    static long millis(long ticks) { return ticks <= 621355968000000000L ? 0 : (ticks - 621355968000000000L) / 10000L; }
+
+    /** One transfer: lets the user cancel it and counts its files. */
     static final class Cancel {
         volatile boolean canceled;
+        volatile int files, no; // files: how many the whole transfer has, 0 = unknown
+        volatile long bytes, done;
+        final List<String> skipped = new ArrayList<>(); // could not be read, the rest was still transferred
         private Socket sock;
 
         synchronized void attach(Socket s) throws IOException {
@@ -67,7 +83,7 @@ final class Net {
             w.flush();
             if (w.bool()) return;
             String m = w.str();
-            throw m.equals(BAD_PIN) ? new PinException() : new IOException(m);
+            throw m.equals(BAD_PIN) ? new PinException() : new RefusedException(m);
         }
 
         public void close() { try { s.close(); } catch (IOException ignored) { } }
@@ -115,11 +131,21 @@ final class Net {
         }
     }
 
-    static void sendFile(String ip, InputStream src, long len, String rel, Progress p, Cancel cancel) throws IOException {
-        try (Conn c = new Conn(ip, "PUT", rel, cancel)) {
-            c.w.i64(len);
+    static void sendFile(String ip, InputStream src, long len, String rel, long modified, Progress p, Cancel cancel) throws IOException {
+        try { send(ip, src, len, rel, modified, true, p, cancel); }
+        catch (RefusedException e) {
+            if (!isUnknown(e)) throw e;
+            send(ip, src, len, rel, modified, false, p, cancel); // refused before the first byte of the file was read
+        }
+        if (cancel != null) cancel.done += len;
+    }
+
+    private static void send(String ip, InputStream src, long len, String rel, long modified, boolean dates, Progress p, Cancel cancel) throws IOException {
+        try (Conn c = new Conn(ip, dates ? "PUT3|" + len + "|" + ticks(modified) : "PUT", rel, cancel)) {
+            if (!dates) c.w.i64(len);
             c.s.setSoTimeout(150000); // the recipient may be answering two questions
             c.ok();
+            if (dates && c.w.bool()) { c.w.out.write(0); c.w.flush(); } // the file exists: keep both
             c.s.setSoTimeout(60000);
             try { copy(src, c.w.out, len, nameOf(rel), p, cancel); c.w.flush(); }
             catch (IOException e) {
@@ -134,17 +160,48 @@ final class Net {
         String name = nameOf(rel);
         checkName(name);
         if (dir) {
-            List<Entry> items = list(ip, rel);
+            List<Entry> items;
+            try { items = list(ip, rel); }
+            catch (RefusedException e) { if (!skip(cancel, rel, e)) throw e; cancel.no++; return new File(localDir, name); }
             File d = unique(new File(localDir, name));
             if (!d.mkdirs() && !d.isDirectory()) throw new IOException(L.t("Cannot create folder ", "Не удалось создать папку ") + d);
             for (Entry e : items) download(ip, join(rel, e.name), e.dir, d, p, cancel);
             return d;
         }
-        try (Conn c = new Conn(ip, "GET", rel, cancel)) {
+        if (cancel != null) cancel.no++;
+        try {
+            try { return get(ip, rel, localDir, true, p, cancel); }
+            catch (RefusedException e) { if (!isUnknown(e)) throw e; return get(ip, rel, localDir, false, p, cancel); }
+        } catch (RefusedException e) { if (!skip(cancel, rel, e)) throw e; return new File(localDir, name); }
+    }
+
+    /** Inside a folder one unreadable file must not stop the rest. */
+    private static boolean skip(Cancel t, String rel, RefusedException e) {
+        if (t == null || t.files < 2) return false;
+        t.skipped.add(rel + ": " + e.getMessage());
+        return true;
+    }
+
+    private static File get(String ip, String rel, File localDir, boolean dates, Progress p, Cancel cancel) throws IOException {
+        try (Conn c = new Conn(ip, dates ? "GET2" : "GET", rel, cancel)) {
             c.ok();
-            long len = c.w.i64();
-            try { return receive(c.w.in, len, new File(localDir, name), p, cancel, false); }
+            long len = c.w.i64(), modified = dates ? millis(c.w.i64()) : 0;
+            File f;
+            try { f = receive(c.w.in, len, new File(localDir, nameOf(rel)), p, cancel, false, modified); }
             catch (IOException e) { if (cancel != null && cancel.canceled) throw new Canceled(); throw e; }
+            if (cancel != null) cancel.done += len;
+            return f;
+        }
+    }
+
+    /** Counts files and bytes of a folder for the common progress. */
+    static void measure(String ip, String rel, Cancel t) throws IOException {
+        List<Entry> items;
+        try { items = list(ip, rel); } catch (RefusedException e) { t.files++; return; } // counts as one item, download reports it
+        for (Entry e : items) {
+            if (t.canceled) throw new Canceled();
+            if (e.dir) measure(ip, join(rel, e.name), t);
+            else { t.files++; t.bytes += e.size; }
         }
     }
 
@@ -194,7 +251,7 @@ final class Net {
     }
 
     /** Writes n bytes to a .part file, then renames it to a free name next to target. */
-    static File receive(InputStream src, long n, File target, Progress p, Cancel cancel, boolean replace) throws IOException {
+    static File receive(InputStream src, long n, File target, Progress p, Cancel cancel, boolean replace, long modified) throws IOException {
         File part;
         synchronized (receiving) {
             if (!(replace && target.isFile() && !new File(target.getPath() + ".part").exists())) target = unique(target);
@@ -203,6 +260,7 @@ final class Net {
         }
         try {
             try (OutputStream f = new BufferedOutputStream(new FileOutputStream(part), 1 << 16)) { copy(src, f, n, target.getName(), p, cancel); }
+            if (modified > 0) part.setLastModified(modified);
             synchronized (receiving) {
                 if (replace && target.isFile()) java.nio.file.Files.move(part.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING); // old file stays if the move fails
                 else {

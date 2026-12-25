@@ -17,6 +17,8 @@ final class Server {
         CompletableFuture<Boolean> ask(String from, String what);
         void progress(String from, String name, long done, long total);
         void received(String from, File f);
+        /** A file is being sent or received right now. */
+        default void active(boolean on) { }
     }
 
     static final int MAX_FAILS = 5;
@@ -92,6 +94,11 @@ final class Server {
             try {
                 String pin = w.str(), cmd = w.str(), rel = w.str();
                 long len = cmd.equals("PUT") || cmd.equals("PUT2") ? w.i64() : 0;
+                long modified = 0;
+                if (cmd.startsWith("PUT3|")) { // PUT2 plus the file's date; size and date are inside the command, so an older version leaves nothing unread
+                    String[] a = cmd.split("\\|");
+                    len = Long.parseLong(a[1]); modified = Net.millis(Long.parseLong(a[2])); cmd = "PUT2";
+                }
                 String newName = cmd.equals("REN") ? w.str() : null;
                 int offerCount = 0; long offerSize = 0; String offerNames = null;
                 if (cmd.equals("OFFER")) { offerCount = w.i32(); offerSize = w.i64(); offerNames = w.str(); }
@@ -145,8 +152,8 @@ final class Server {
                         int n = 0;
                         for (File f : all) if (f.isDirectory() || !f.getName().endsWith(".part")) n++;
                         w.bool(true); w.i32(n);
-                        for (File f : all) if (f.isDirectory()) { w.str(f.getName()); w.bool(true); w.i64(0); if (dates) w.i64(f.lastModified() * 10000L + 621355968000000000L); }
-                        for (File f : all) if (!f.isDirectory() && !f.getName().endsWith(".part")) { w.str(f.getName()); w.bool(false); w.i64(f.length()); if (dates) w.i64(f.lastModified() * 10000L + 621355968000000000L); }
+                        for (File f : all) if (f.isDirectory()) { w.str(f.getName()); w.bool(true); w.i64(0); if (dates) w.i64(Net.ticks(f.lastModified())); }
+                        for (File f : all) if (!f.isDirectory() && !f.getName().endsWith(".part")) { w.str(f.getName()); w.bool(false); w.i64(f.length()); if (dates) w.i64(Net.ticks(f.lastModified())); }
                         break;
                     }
                     case "MKD":
@@ -158,11 +165,13 @@ final class Server {
                         w.bool(true); w.i64(root.getUsableSpace());
                         break;
                     case "GET":
+                    case "GET2":
+                        host.active(true);
                         try (InputStream f = new FileInputStream(p)) {
                             long n = p.length();
-                            w.bool(true); w.i64(n); w.flush();
+                            w.bool(true); w.i64(n); if (cmd.equals("GET2")) w.i64(Net.ticks(p.lastModified())); w.flush();
                             Net.copy(f, w.out, n, p.getName(), null, null);
-                        }
+                        } finally { host.active(false); }
                         break;
                     case "PUT":
                     case "PUT2": {
@@ -184,7 +193,10 @@ final class Server {
                                 replace = d == 1;
                             }
                         } else { w.bool(true); w.flush(); }
-                        File saved = Net.receive(w.in, len, p, (name, done, total) -> host.progress(from, name, done, total), null, replace);
+                        File saved;
+                        host.active(true);
+                        try { saved = Net.receive(w.in, len, p, (name, done, total) -> host.progress(from, name, done, total), null, replace, modified); }
+                        finally { host.active(false); }
                         touch(from);
                         w.bool(true);
                         host.received(from, saved);

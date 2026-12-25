@@ -20,7 +20,7 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.6.5.0")]
+[assembly: System.Reflection.AssemblyVersion("1.6.6.0")]
 
 static class L
 {
@@ -148,6 +148,7 @@ static class Program
                 MessageBox.Show(L.T("Port ", "Порт ") + TcpPort + L.T(" is used by another program.", " занят другой программой."), "LanFiles");
                 return 0;
             }
+            ThreadPool.QueueUserWorkItem(_ => CleanTemp(CopyDir));
             var main = new MainForm(startHidden);
             Ipc.StartServer(main.OnPipe);
             Application.Run(main);
@@ -424,7 +425,7 @@ static class Program
         }
     }
 
-    public static string ReceiveFile(Stream src, long n, string target, Action<long> progress, bool replace = false)
+    public static string ReceiveFile(Stream src, long n, string target, Action<long> progress, bool replace = false, long modified = 0)
     {
         lock (receiving)
         {
@@ -435,6 +436,9 @@ static class Program
         try
         {
             using (var f = File.Create(part)) Copy(src, f, n, progress);
+            if (modified > 0)
+                try { File.SetLastWriteTimeUtc(part, new DateTime(modified, DateTimeKind.Utc)); }
+                catch (IOException) { } catch (UnauthorizedAccessException) { } catch (ArgumentException) { }
             if (replace && File.Exists(target))
             {
                 string old = UniquePath(target + ".old"); // works on network shares too; the old file comes back if the move fails
@@ -448,6 +452,20 @@ static class Program
         finally { lock (receiving) receiving.Remove(target); }
         return target;
     }
+
+    /// <summary>Removes copies made for the clipboard more than a day ago.</summary>
+    public static void CleanTemp(string dir)
+    {
+        try
+        {
+            if (!Directory.Exists(dir)) return;
+            foreach (var d in Directory.GetDirectories(dir))
+                try { if (Directory.GetCreationTimeUtc(d) < DateTime.UtcNow.AddDays(-1)) Directory.Delete(d, true); }
+                catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+        catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+    public static readonly string CopyDir = Path.Combine(Path.GetTempPath(), "LanFiles");
 
     static readonly HashSet<string> receiving = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -578,6 +596,43 @@ static class Program
             Client.SendFile(ip, one, "d.txt", s);
             Assert(File.Exists(Path.Combine(share2, "d.txt")) && asked == 3, "accepted offer lets files in");
             File.WriteAllText(Path.Combine(src, "r1.txt"), "NEW"); File.WriteAllText(Path.Combine(src, "r2.txt"), "OTHER");
+            string dated = Path.Combine(src, "dated.txt"); File.WriteAllText(dated, "x");
+            var y2020 = new DateTime(2020, 5, 6, 7, 8, 9, DateTimeKind.Utc); File.SetLastWriteTimeUtc(dated, y2020);
+            Client.SendFile(ip, dated, "dated.txt", s);
+            Assert(File.GetLastWriteTimeUtc(Path.Combine(share2, "dated.txt")) == y2020, "date kept on upload");
+            string back = Path.Combine(tmp, "back"); Directory.CreateDirectory(back);
+            Client.Download(ip, "dated.txt", false, back, s);
+            Assert(File.GetLastWriteTimeUtc(Path.Combine(back, "dated.txt")) == y2020, "date kept on download");
+
+            string batch = Path.Combine(tmp, "batch"); Directory.CreateDirectory(batch);
+            for (int i = 0; i < 4; i++) File.WriteAllText(Path.Combine(batch, i + ".txt"), "1234567890");
+            var last = new List<string>();
+            var up = new Transfer();
+            using (File.Open(Path.Combine(batch, "1.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                up.Run(() => { Client.CheckSpace(ip, "", new[] { batch }, "t"); Client.Upload(ip, batch, "", (x, y) => last.Add(y + x)); });
+            Assert(up.Skipped.Count == 1 && up.Files == 4 && Directory.GetFiles(Path.Combine(share2, "batch")).Length == 3, "a busy file is skipped, the rest arrives");
+            Assert(last.Last().StartsWith("50") && last.Last().Contains("4" + L.T(" of ", " из ") + "4"), "common progress: " + last.Last());
+            var down = new Transfer();
+            using (File.Open(Path.Combine(share2, "batch", "2.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                down.Run(() => Client.DownloadAll(ip, "", new List<Entry> { new Entry { Name = "batch", IsDir = true } }, back, s));
+            Assert(down.Skipped.Count == 1 && down.Files == 3 && down.Bytes == 30 && Directory.GetFiles(Path.Combine(back, "batch")).Length == 2, "a busy remote file is skipped, the rest arrives");
+
+            string why = "";
+            try { new Transfer().Run(() => Client.DownloadAll(ip, "", new List<Entry> { new Entry { Name = "gone.txt" } }, back, s)); } catch (IOException e) { why = e.Message; }
+            Assert(why.Contains("gone.txt"), "a single refused file shows the reason: " + why);
+            var mixed = new Transfer();
+            mixed.Run(() => Client.DownloadAll(ip, "", new List<Entry> { new Entry { Name = "gone", IsDir = true }, new Entry { Name = "dated.txt" } }, back, s));
+            Assert(mixed.Files == 2 && mixed.FileNo == 2 && mixed.Skipped.Count == 1 && mixed.Skipped[0].StartsWith("gone: "), "a refused folder counts as one item");
+
+            var rows = new[] { new Entry { Name = "a10", Size = 1, Modified = 3 }, new Entry { Name = "a2", Size = 5, Modified = 1 }, new Entry { Name = "z", IsDir = true } };
+            Func<int, bool, string> order = (by, desc) => string.Join(",", RemoteForm.Sort(rows, by, desc, e => "").Select(e => e.Name));
+            Assert(order(0, false) == "z,a2,a10" && order(0, true) == "z,a10,a2" && order(1, true) == "z,a10,a2" && order(3, true) == "z,a2,a10" && order(2, true) == "z,a2,a10", "sorting");
+
+            string copies = Path.Combine(tmp, "copies"); Directory.CreateDirectory(Path.Combine(copies, "old")); Directory.CreateDirectory(Path.Combine(copies, "new"));
+            Directory.SetCreationTimeUtc(Path.Combine(copies, "old"), DateTime.UtcNow.AddDays(-2));
+            CleanTemp(copies);
+            Assert(!Directory.Exists(Path.Combine(copies, "old")) && Directory.Exists(Path.Combine(copies, "new")), "old clipboard copies removed");
+
             int existsAsked = 0, code = 1;
             Client.ExistsAsk = (i, n) => { existsAsked++; return code; };
             Func<string, string> read = n => File.ReadAllText(Path.Combine(share2, n));
@@ -716,6 +771,9 @@ static class Native
         public IntPtr hwnd; public uint wFunc; public string pFrom; public string pTo; public ushort fFlags;
         public bool fAnyOperationsAborted; public IntPtr hNameMappings; public string lpszProgressTitle;
     }
+
+    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
+    public static extern int StrCmpLogicalW(string a, string b);
 
     static int ColorRef(Color c) { return c.R | (c.G << 8) | (c.B << 16); }
 
@@ -956,11 +1014,18 @@ static class Server
             c.ReceiveTimeout = c.SendTimeout = 60000;
             var s = c.GetStream();
             var r = new SafeReader(s);
-            var w = new BinaryWriter(s, Encoding.UTF8);
+            c.NoDelay = true;
+            var w = new BinaryWriter(new BufferedStream(s, 65536), Encoding.UTF8);
             try
             {
                 string pin = r.ReadString(), cmd = r.ReadString(), rel = r.ReadString();
                 long len = cmd == "PUT" || cmd == "PUT2" ? r.ReadInt64() : 0;
+                long modified = 0;
+                if (cmd.StartsWith("PUT3|")) // PUT2 plus the file's date; size and date are inside the command, so an older version leaves nothing unread
+                {
+                    var a = cmd.Split('|');
+                    len = long.Parse(a[1]); modified = long.Parse(a[2]); cmd = "PUT2";
+                }
                 string newName = cmd == "REN" ? r.ReadString() : null;
                 int offerCount = 0; long offerSize = 0; string offerNames = null;
                 if (cmd == "OFFER") { offerCount = r.ReadInt32(); offerSize = r.ReadInt64(); offerNames = r.ReadString(); }
@@ -1038,9 +1103,9 @@ static class Server
                 {
                     w.Write(true); w.Write(new DriveInfo(Path.GetPathRoot(p)).AvailableFreeSpace);
                 }
-                else if (cmd == "GET")
+                else if (cmd == "GET" || cmd == "GET2")
                 {
-                    using (var f = File.OpenRead(p)) { w.Write(true); w.Write(f.Length); w.Flush(); f.CopyTo(s); }
+                    using (var f = File.OpenRead(p)) { w.Write(true); w.Write(f.Length); if (cmd == "GET2") w.Write(File.GetLastWriteTimeUtc(p).Ticks); w.Flush(); f.CopyTo(s); }
                 }
                 else if (cmd == "PUT" || cmd == "PUT2")
                 {
@@ -1067,7 +1132,7 @@ static class Server
                     var inc = new Program.Incoming { Ip = from, Name = Path.GetFileName(p), Total = len, Sock = c };
                     lock (Program.Incomings) Program.Incomings.Add(inc);
                     string saved;
-                    try { if (cmd == "PUT") w.Write(true); w.Flush(); saved = Program.ReceiveFile(s, len, p, d => Interlocked.Exchange(ref inc.Done, d), replace); }
+                    try { if (cmd == "PUT") w.Write(true); w.Flush(); saved = Program.ReceiveFile(s, len, p, d => Interlocked.Exchange(ref inc.Done, d), replace, modified); }
                     finally
                     {
                         lock (Program.Incomings) Program.Incomings.Remove(inc);
@@ -1104,7 +1169,7 @@ static class Server
             }
             catch (Exception e)
             {
-                try { w.Write(false); w.Write(e.Message); w.Flush(); } catch (IOException) { } catch (ObjectDisposedException) { }
+                try { w.Write(false); w.Write(e.Message); w.Flush(); } catch (Exception) { } // already closed: nobody to answer
             }
         }
     }
@@ -1131,6 +1196,9 @@ class SafeReader : BinaryReader
 
 class NoSpaceException : IOException { public NoSpaceException(string m) : base(m) { } }
 
+/// <summary>The other computer answered with an error (the connection itself is fine).</summary>
+class RefusedException : IOException { public RefusedException(string m) : base(m) { } }
+
 class PinException : IOException { public PinException() : base(L.T("Wrong computer password", "Неверный пароль компьютера")) { } }
 
 class Transfer
@@ -1141,6 +1209,22 @@ class Transfer
     public volatile bool Canceled;
     public int Sticky = -1; // "for all" answer about files that already exist
     public static Transfer Current { get { return current; } }
+    public int Files, FileNo; // Files: how many the whole transfer has, 0 = unknown
+    public long Bytes, Done;
+    public readonly List<string> Skipped = new List<string>(); // could not be read, the rest was still transferred
+    public readonly Stopwatch Clock = new Stopwatch(); // stands still while the user is being asked
+
+    public static void Plan(int files, long bytes)
+    {
+        var t = current;
+        if (t == null) return;
+        t.Files = files; t.Bytes = bytes; t.FileNo = 0; t.Done = 0; t.Skipped.Clear(); t.Clock.Restart();
+    }
+
+    public string SkippedText()
+    {
+        return L.T("Skipped: ", "Пропущено: ") + Skipped.Count + "\n\n" + string.Join("\n", Skipped.Take(10)) + (Skipped.Count > 10 ? "\n…" : "");
+    }
 
     public static void Attach(TcpClient c)
     {
@@ -1176,8 +1260,9 @@ class Conn : IDisposable
         if (!ar.AsyncWaitHandle.WaitOne(5000)) { C.Close(); throw new IOException(L.T("Computer ", "Компьютер ") + ip + L.T(" is not responding", " не отвечает")); }
         C.EndConnect(ar);
         C.ReceiveTimeout = C.SendTimeout = 60000;
+        C.NoDelay = true;
         S = C.GetStream();
-        R = new SafeReader(S); W = new BinaryWriter(S, Encoding.UTF8);
+        R = new SafeReader(S); W = new BinaryWriter(new BufferedStream(S, 65536), Encoding.UTF8);
         W.Write(Program.PinFor(ip)); W.Write(cmd); W.Write(rel);
     }
 
@@ -1186,7 +1271,7 @@ class Conn : IDisposable
         W.Flush();
         if (R.ReadBoolean()) return;
         string msg = R.ReadString();
-        throw msg == Program.BadPin ? new PinException() : new IOException(msg);
+        throw msg == Program.BadPin ? new PinException() : (IOException)new RefusedException(msg);
     }
     public void Dispose() { C.Close(); }
 }
@@ -1197,6 +1282,19 @@ static class Client
 
     static Action<long> Progress(Action<string, int> status, string what, long total)
     {
+        var t = Transfer.Current;
+        if (t != null && t.Files > 1)
+        {
+            long before = t.Done;
+            string count = "\t" + t.FileNo + L.T(" of ", " из ") + t.Files;
+            Action<long> all = done =>
+            {
+                string sp = Speed(before + done, t.Clock);
+                status(what + count + (sp == "" ? "" : "  ·  " + sp.Substring(1)), t.Bytes == 0 ? 100 : (int)Math.Min(100, (before + done) * 100 / t.Bytes));
+            };
+            all(0);
+            return all;
+        }
         status(what, 0);
         var clock = Stopwatch.StartNew();
         return done => status(what + Speed(done, clock), total == 0 ? 100 : (int)(done * 100 / total));
@@ -1249,24 +1347,73 @@ static class Client
         }
     }
 
+    /// <summary>Downloads several entries of one folder as one transfer with common progress.</summary>
+    public static void DownloadAll(string ip, string dir, List<Entry> items, string localDir, Action<string, int> status)
+    {
+        int files = 0; long bytes = 0;
+        if (items.Count > 1 || items.Any(e => e.IsDir)) status(L.T("Counting files…", "Считаем файлы…"), -1);
+        foreach (var e in items) Measure(ip, Join(dir, e.Name), e, ref files, ref bytes);
+        Transfer.Plan(files, bytes);
+        foreach (var e in items) Download(ip, Join(dir, e.Name), e.IsDir, localDir, status);
+    }
+
+    static void Measure(string ip, string rel, Entry e, ref int files, ref long bytes)
+    {
+        if (!e.IsDir) { files++; bytes += e.Size; return; }
+        List<Entry> items;
+        try { items = List(ip, rel); } catch (RefusedException) { files++; return; } // counts as one item, Download reports it
+        foreach (var x in items) Measure(ip, Join(rel, x.Name), x, ref files, ref bytes);
+    }
+
+    /// <summary>Runs the newer command; if that computer does not know it, remembers this and runs the older one.</summary>
+    static T Newest<T>(string ip, string cmd, Func<T> fresh, Func<T> older)
+    {
+        string key = ip + "|" + cmd;
+        bool old; lock (unknown) old = unknown.Contains(key);
+        if (!old)
+            try { return fresh(); }
+            catch (IOException e) { if (!IsUnknown(e)) throw; lock (unknown) unknown.Add(key); }
+        return older();
+    }
+    static readonly HashSet<string> unknown = new HashSet<string>(); // "ip|command" that an older version did not understand
+
     public static void Download(string ip, string rel, bool isDir, string localDir, Action<string, int> status)
     {
         string name = Path.GetFileName(rel);
         Program.CheckName(name);
-        if (isDir)
+        var t = Transfer.Current;
+        if (!isDir && t != null) t.FileNo++;
+        try
         {
-            var items = List(ip, rel);
-            string d = Program.UniquePath(Path.Combine(localDir, name));
-            Directory.CreateDirectory(d);
-            foreach (var e in items) Download(ip, Join(rel, e.Name), e.IsDir, d, status);
-            return;
+            if (isDir)
+            {
+                var items = List(ip, rel);
+                string d = Program.UniquePath(Path.Combine(localDir, name));
+                Directory.CreateDirectory(d);
+                foreach (var e in items) Download(ip, Join(rel, e.Name), e.IsDir, d, status);
+            }
+            else Newest(ip, "GET2", () => Get(ip, rel, localDir, status, true), () => Get(ip, rel, localDir, status, false));
         }
-        using (var c = new Conn(ip, "GET", rel))
+        catch (RefusedException e)
+        {
+            if (t == null || t.Files < 2) throw;
+            if (isDir) t.FileNo++;
+            t.Skipped.Add(rel + ": " + e.Message);
+        }
+    }
+
+    static bool Get(string ip, string rel, string localDir, Action<string, int> status, bool dates)
+    {
+        string name = Path.GetFileName(rel);
+        using (var c = new Conn(ip, dates ? "GET2" : "GET", rel))
         {
             c.CheckOk();
-            long len = c.R.ReadInt64();
-            Program.ReceiveFile(c.S, len, Path.Combine(localDir, name), Progress(status, L.T("Downloading: ", "Скачивание: ") + name, len));
+            long len = c.R.ReadInt64(), modified = dates ? c.R.ReadInt64() : 0;
+            Program.ReceiveFile(c.S, len, Path.Combine(localDir, name), Progress(status, L.T("Downloading: ", "Скачивание: ") + name, len), false, modified);
+            var t = Transfer.Current;
+            if (t != null) t.Done += len;
         }
+        return true;
     }
 
     public static void Upload(string ip, string localPath, string remoteDir, Action<string, int> status)
@@ -1299,16 +1446,19 @@ static class Client
         }
     }
 
-    public static long TotalSize(IEnumerable<string> paths)
+    static List<long> Sizes(IEnumerable<string> paths)
     {
-        return paths.Sum(p => Directory.Exists(p)
-            ? Directory.GetFiles(p, "*", SearchOption.AllDirectories).Sum(f => new FileInfo(f).Length)
-            : new FileInfo(p).Length);
+        return paths.SelectMany(p => Directory.Exists(p) ? Directory.GetFiles(p, "*", SearchOption.AllDirectories) : new[] { p }).Select(f => new FileInfo(f).Length).ToList();
     }
+
+    public static long TotalSize(IEnumerable<string> paths) { return Sizes(paths).Sum(); }
 
     public static long CheckSpace(string ip, string remoteDir, IEnumerable<string> paths, string pcName)
     {
-        long free = Free(ip, remoteDir), need = TotalSize(paths);
+        long free = Free(ip, remoteDir);
+        var sizes = Sizes(paths);
+        long need = sizes.Sum();
+        Transfer.Plan(sizes.Count, need);
         if (free >= 0 && need > free)
             throw new NoSpaceException(L.T("Not enough space on ", "Недостаточно места на ") + pcName + "\n\n"
                 + L.T("Needed: ", "Нужно: ") + RemoteForm.FormatSize(need) + "\n" + L.T("Free: ", "Свободно: ") + RemoteForm.FormatSize(free));
@@ -1317,52 +1467,69 @@ static class Client
 
     /// <summary>Asks what to do with a file that already exists on the recipient: 0 keep both, 1 replace, 2 skip; +10 = for all files of this transfer.</summary>
     public static Func<string, string, int> ExistsAsk;
-    static readonly HashSet<string> noPut2 = new HashSet<string>(); // computers that only know PUT
 
     static int Decide(string ip, string name)
     {
         var t = Transfer.Current;
         if (t != null && t.Sticky >= 0) return t.Sticky;
         var h = ExistsAsk;
-        int r = h == null ? 0 : h(ip, name);
+        int r = 0;
+        if (h != null)
+        {
+            if (t != null) t.Clock.Stop();
+            r = h(ip, name);
+            if (t != null) t.Clock.Start();
+        }
         if (r >= 10) { r -= 10; if (t != null) t.Sticky = r; }
         return r;
     }
 
     public static void SendFile(string ip, string local, string rel, Action<string, int> status)
     {
-        bool old; lock (noPut2) old = noPut2.Contains(ip);
-        if (!old)
+        var t = Transfer.Current;
+        if (t != null) t.FileNo++;
+        FileStream f;
+        try { f = File.OpenRead(local); }
+        catch (Exception e)
         {
-            try { SendFile(ip, local, rel, status, true); return; }
-            catch (IOException e)
-            {
-                if (!IsUnknown(e)) throw;
-                lock (noPut2) noPut2.Add(ip);
-            }
+            if (t == null || !(e is IOException || e is UnauthorizedAccessException)) throw;
+            t.Skipped.Add(local + ": " + e.Message);
+            return;
         }
-        SendFile(ip, local, rel, status, false);
+        using (f)
+        {
+            Newest(ip, "PUT3", () => Send(ip, f, local, rel, status, 3), () =>
+                Newest(ip, "PUT2", () => Send(ip, f, local, rel, status, 2), () => Send(ip, f, local, rel, status, 1)));
+            if (t != null) t.Done += f.Length;
+        }
     }
 
-    static void SendFile(string ip, string local, string rel, Action<string, int> status, bool v2)
+    static bool Send(string ip, FileStream f, string local, string rel, Action<string, int> status, int version)
     {
-        using (var f = File.OpenRead(local))
-        using (var c = new Conn(ip, v2 ? "PUT2" : "PUT", rel))
+        string cmd = version == 3 ? "PUT3|" + f.Length + "|" + File.GetLastWriteTimeUtc(local).Ticks : version == 2 ? "PUT2" : "PUT";
+        using (var c = new Conn(ip, cmd, rel))
         {
-            c.W.Write(f.Length);
+            if (version < 3) c.W.Write(f.Length);
             c.C.ReceiveTimeout = 150000; // the recipient may be answering a question
-            c.CheckOk();
-            if (v2 && c.R.ReadBoolean())
+            try { c.CheckOk(); }
+            catch (IOException e)
+            {
+                // 1.6.3 and older close the connection without reading the size, and the reset can overtake their "Unknown command".
+                if (version != 2 || e is RefusedException || e is PinException) throw;
+                return Send(ip, f, local, rel, status, 1);
+            }
+            if (version > 1 && c.R.ReadBoolean())
             {
                 int d = Decide(ip, Path.GetFileName(local));
                 c.W.Write((byte)d); c.W.Flush();
-                if (d == 2) { c.CheckOk(); return; }
+                if (d == 2) { c.CheckOk(); return true; }
             }
             c.C.ReceiveTimeout = 60000;
             try { Program.Copy(f, c.S, f.Length, Progress(status, L.T("Sending: ", "Отправка: ") + Path.GetFileName(local), f.Length)); }
             catch (IOException) { throw new IOException(L.T("The transfer was interrupted: the recipient canceled it or went offline", "Передача прервана: получатель отменил её или отключился")); }
             c.CheckOk();
         }
+        return true;
     }
 
     public static void Offer(string ip, string remoteDir, ICollection<string> paths, long total = -1)
@@ -2066,8 +2233,12 @@ class BusyForm : Form
         try
         {
             await PinPrompt.Retry(() => { t.Run(() => work(Report)); return true; }, () => !IsDisposed && AskPin());
-            if (!IsDisposed) { StatusLabel.Text = done; Bar.Value = -1; }
-            return true;
+            if (IsDisposed) return true;
+            StatusLabel.Text = done; Bar.Value = -1;
+            if (t.Skipped.Count == 0) return true;
+            StatusLabel.Text = t.SkippedText().Split('\n')[0];
+            MessageBox.Show(this, t.SkippedText(), "LanFiles", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return t.Skipped.Count < t.Files;
         }
         catch (OperationCanceledException)
         {
@@ -2596,6 +2767,12 @@ class MainForm : Form
         finally { picking = false; }
     }
 
+    void ShowWarning(string text)
+    {
+        if (Visible) MessageBox.Show(this, text, "LanFiles", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        else MessageBox.Show(text, "LanFiles", MessageBoxButtons.OK, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button1, MessageBoxOptions.DefaultDesktopOnly);
+    }
+
     async void SendBatch(string ip, List<string> paths, string dir = "")
     {
         string name = NameOf(ip);
@@ -2621,13 +2798,14 @@ class MainForm : Form
                 return true;
             }, () => !IsDisposed && PinPrompt.Ask(Visible ? this : null, ip, name));
             string what = paths.Count == 1 ? Path.GetFileName(paths[0].TrimEnd('\\')) : L.T("Items: ", "Объектов: ") + paths.Count;
-            Notify(L.T("Sent to ", "Отправлено на ") + name, what, null);
+            win.Close();
+            if (tr.Skipped.Count > 0) ShowWarning(tr.SkippedText());
+            if (tr.Skipped.Count == 0 || tr.Skipped.Count < tr.Files) Notify(L.T("Sent to ", "Отправлено на ") + name, what, null);
         }
         catch (OperationCanceledException) { }
         catch (NoSpaceException e)
         {
-            if (Visible) MessageBox.Show(this, e.Message, "LanFiles", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            else MessageBox.Show(e.Message, "LanFiles", MessageBoxButtons.OK, MessageBoxIcon.Error, MessageBoxDefaultButton.Button1, MessageBoxOptions.DefaultDesktopOnly);
+            ShowWarning(e.Message);
         }
         catch (Exception e)
         {
@@ -3181,6 +3359,7 @@ class RemoteForm : BusyForm
         tip.SetToolTip(bUp, L.T("Up (Backspace)", "Вверх (Backspace)")); tip.SetToolTip(bRefresh, L.T("Refresh (F5)", "Обновить (F5)"));
         tip.SetToolTip(bRen, L.T("Rename (F2)", "Переименовать (F2)")); tip.SetToolTip(bDel, L.T("Move to Recycle Bin (Delete)", "Удалить в корзину (Delete)"));
         bar.Controls.AddRange(new Control[] { bBack, Separator(), bUp, bRefresh, Separator(), bSendFiles, bSendFolder, bSendText, bDown, Separator(), bRen, bDel });
+        ClientSize = new Size(Math.Max(ClientSize.Width, bar.PreferredSize.Width), ClientSize.Height); // Russian captions are longer
 
         crumb = new Label { Dock = DockStyle.Top, Height = Theme.S(44), Font = Theme.Subtitle, Padding = new Padding(Theme.S(36), 0, Theme.S(22), 0), TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
         crumb.Paint += (s, e) =>
@@ -3204,6 +3383,7 @@ class RemoteForm : BusyForm
             Native.SetWindowTheme(Native.SendMessage(lv.Handle, 0x101F , IntPtr.Zero, IntPtr.Zero), "DarkMode_Explorer", null);
         };
         lv.DrawColumnHeader += DrawHeader;
+        lv.ColumnClick += (s, e) => SortByClick();
         lv.DrawItem += (s, e) => { };
         lv.DrawSubItem += DrawRow;
         lv.Resize += (s, e) =>
@@ -3301,6 +3481,55 @@ class RemoteForm : BusyForm
         name = new Rectangle(row.X, row.Y, created.X - row.X, row.Height);
     }
 
+    int sortBy; // 0 name, 1 date, 2 type, 3 size
+    bool sortDesc;
+    List<Entry> shown = new List<Entry>();
+
+    /// <summary>Folders first, then by the column; equal rows go by name, numbers inside names in natural order like in Explorer.</summary>
+    public static List<Entry> Sort(IEnumerable<Entry> items, int by, bool desc, Func<Entry, string> type)
+    {
+        var l = items.ToList();
+        l.Sort((a, b) =>
+        {
+            if (a.IsDir != b.IsDir) return a.IsDir ? -1 : 1;
+            int c = by == 1 ? a.Modified.CompareTo(b.Modified) : by == 2 ? string.Compare(type(a), type(b), StringComparison.CurrentCultureIgnoreCase) : by == 3 ? a.Size.CompareTo(b.Size) : 0;
+            if (c == 0 && by != 0) return Native.StrCmpLogicalW(a.Name, b.Name);
+            if (by == 0) c = Native.StrCmpLogicalW(a.Name, b.Name);
+            return desc ? -c : c;
+        });
+        return l;
+    }
+
+    void SortByClick()
+    {
+        int x = lv.PointToClient(Cursor.Position).X;
+        Rectangle n, d, t, sz;
+        Columns(new Rectangle(0, 0, lv.Columns[0].Width, 1), out n, out d, out t, out sz);
+        int by = x >= sz.X ? 3 : t.Width > 0 && x >= t.X ? 2 : d.Width > 0 && x >= d.X ? 1 : 0;
+        sortDesc = by == sortBy ? !sortDesc : by == 1 || by == 3; // newest and biggest first
+        sortBy = by;
+        Fill();
+        lv.Invalidate(true);
+    }
+
+    void Fill()
+    {
+        var sel = new HashSet<Entry>(Selected());
+        lv.BeginUpdate(); lv.Items.Clear(); hot = null;
+        string type;
+        var rows = Sort(shown, sortBy, sortDesc, e => { IconKey(e, out type); return type; }).Select(e =>
+        {
+            string key = IconKey(e, out type);
+            return new ListViewItem(new[] { e.Name, type, e.IsDir ? "" : FormatSize(e.Size), DateText(e.Modified) }, key) { Tag = e };
+        }).ToArray();
+        lv.Items.AddRange(rows);
+        foreach (var r in rows) if (sel.Contains((Entry)r.Tag)) r.Selected = true;
+        lv.EndUpdate();
+        UpdateButtons();
+    }
+
+    string Arrow(int column) { return column != sortBy ? "" : sortDesc ? "  ↓" : "  ↑"; }
+
     static string DateText(long ticks) { return ticks <= 0 ? "" : new DateTime(ticks, DateTimeKind.Utc).ToLocalTime().ToString("g"); }
 
     void DrawHeader(object sender, DrawListViewColumnHeaderEventArgs e)
@@ -3309,10 +3538,10 @@ class RemoteForm : BusyForm
         Rectangle n, cr, t, sz;
         Columns(e.Bounds, out n, out cr, out t, out sz);
         var f = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis;
-        TextRenderer.DrawText(e.Graphics, L.T("Name", "Имя"), Theme.Small, new Rectangle(n.X + Theme.S(12), n.Y, n.Width, n.Height), Theme.TextSecondary, f);
-        if (cr.Width > 0) TextRenderer.DrawText(e.Graphics, L.T("Date modified", "Дата изменения"), Theme.Small, new Rectangle(cr.X + Theme.S(8), cr.Y, cr.Width, cr.Height), Theme.TextSecondary, f);
-        if (t.Width > 0) TextRenderer.DrawText(e.Graphics, L.T("Type", "Тип"), Theme.Small, new Rectangle(t.X + Theme.S(8), t.Y, t.Width, t.Height), Theme.TextSecondary, f);
-        TextRenderer.DrawText(e.Graphics, L.T("Size", "Размер"), Theme.Small, sz, Theme.TextSecondary, f | TextFormatFlags.Right);
+        TextRenderer.DrawText(e.Graphics, L.T("Name", "Имя") + Arrow(0), Theme.Small, new Rectangle(n.X + Theme.S(12), n.Y, n.Width, n.Height), Theme.TextSecondary, f);
+        if (cr.Width > 0) TextRenderer.DrawText(e.Graphics, L.T("Date modified", "Дата изменения") + Arrow(1), Theme.Small, new Rectangle(cr.X + Theme.S(8), cr.Y, cr.Width, cr.Height), Theme.TextSecondary, f);
+        if (t.Width > 0) TextRenderer.DrawText(e.Graphics, L.T("Type", "Тип") + Arrow(2), Theme.Small, new Rectangle(t.X + Theme.S(8), t.Y, t.Width, t.Height), Theme.TextSecondary, f);
+        TextRenderer.DrawText(e.Graphics, L.T("Size", "Размер") + Arrow(3), Theme.Small, sz, Theme.TextSecondary, f | TextFormatFlags.Right);
         using (var p = new Pen(Theme.Stroke)) e.Graphics.DrawLine(p, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
     }
 
@@ -3415,21 +3644,15 @@ class RemoteForm : BusyForm
         catch (Exception e)
         {
             if (IsDisposed || dir != cur) return;
-            lv.Items.Clear(); hot = null; empty.Visible = false;
+            shown = new List<Entry>(); lv.Items.Clear(); hot = null; empty.Visible = false;
             StatusLabel.Text = L.T("Error: ", "Ошибка: ") + e.Message;
             online = false; crumb.Invalidate();
             return;
         }
         if (IsDisposed || dir != cur) return;
         online = true; crumb.Invalidate();
-        lv.BeginUpdate(); lv.Items.Clear(); hot = null;
-        foreach (var e in items)
-        {
-            string type, key = IconKey(e, out type);
-            lv.Items.Add(new ListViewItem(new[] { e.Name, type, e.IsDir ? "" : FormatSize(e.Size), DateText(e.Modified) }, key) { Tag = e });
-        }
-        lv.EndUpdate();
-        UpdateButtons();
+        shown = items;
+        Fill();
         empty.Visible = items.Count == 0;
         StatusLabel.Text = items.Count == 0 ? L.T("Empty folder", "Пустая папка") : L.T("Items: ", "Элементов: ") + items.Count;
     }
@@ -3479,7 +3702,7 @@ class RemoteForm : BusyForm
         var sel = Selected();
         if (sel.Count == 0) { StatusLabel.Text = L.T("Select files or folders", "Выберите файлы или папки"); return; }
         string dir = cur, root = Program.Root;
-        if (await Run(r => { foreach (var e in sel) Client.Download(ip, Client.Join(dir, e.Name), e.IsDir, root, r); },
+        if (await Run(r => Client.DownloadAll(ip, dir, sel, root, r),
                 L.T("Done, downloaded to ", "Готово, скачано в ") + root)
             && MainForm.Instance != null)
             MainForm.Instance.Notify(L.T("Downloaded from ", "Скачано с ") + pcName,
@@ -3491,10 +3714,10 @@ class RemoteForm : BusyForm
     {
         var sel = Selected();
         if (sel.Count == 0) return;
-        string tmp = Path.Combine(Path.GetTempPath(), "LanFiles", Guid.NewGuid().ToString("N").Substring(0, 8));
+        string tmp = Path.Combine(Program.CopyDir, Guid.NewGuid().ToString("N").Substring(0, 8));
         Directory.CreateDirectory(tmp);
         string dir = cur;
-        if (await Run(r => { foreach (var e in sel) Client.Download(ip, Client.Join(dir, e.Name), e.IsDir, tmp, r); },
+        if (await Run(r => Client.DownloadAll(ip, dir, sel, tmp, r),
                 L.T("Copied, paste in Explorer with Ctrl+V", "Скопировано, вставьте в Проводнике через Ctrl+V")))
         {
             var sc = new StringCollection();
